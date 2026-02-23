@@ -1,0 +1,16 @@
+# @package data
+_target_: cpgpt.data.cpgpt_datamodule.CpGPTDataModule
+
+train_dir: ${paths.data_dir}/pangi/processed/train
+val_dir: ${paths.data_dir}/pangi/processed/val
+test_dir: ${paths.data_dir}/pangi/processed/test
+dependencies_dir: ${paths.dependencies_dir}/human
+
+batch_size: 4
+num_workers: 4
+pin_memory: false
+
+max_length: 5000
+dna_llm: nucleotide-transformer-v2-500m-multi-species
+dna_context_len: 2001
+sorting_strategy: sorted_chromosome

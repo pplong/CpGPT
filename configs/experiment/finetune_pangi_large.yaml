@@ -1,0 +1,54 @@
+# @package _global_
+
+defaults:
+  - override /data: pangi
+  - override /model/net: large
+  - _self_
+
+tags: ["finetune_pangi_large", "finetuning", "large", "pangi"]
+
+logger:
+  wandb:
+    tags: ${tags}
+
+seed: 42
+
+model:
+  training:
+    binarize_input: false
+    condition_decoder_loss: bce
+    loss_weights:
+      condition_loss: 1.0
+  optimizer:
+    lr: 0.00001
+  net:
+    use_condition_decoder: true
+    condition_size: 1
+
+trainer:
+  min_steps: 300
+  max_steps: 6000
+  val_check_interval: 60
+
+data:
+  batch_size: 4
+
+callbacks:
+  model_checkpoint:
+    monitor: "val/condition_loss"
+    filename: "step_{step:06d}"
+  early_stopping:
+    _target_: lightning.pytorch.callbacks.EarlyStopping
+    monitor: "val/condition_loss"
+    mode: "min"
+    min_delta: 0.0005
+    patience: 20
+    verbose: false
+
+strict_load: false
+
+model_ckpt_path: ${paths.dependencies_dir}/model/weights/large.ckpt
+
+hydra:
+  run:
+    dir: ${paths.log_dir}/experiments/${tags[0]}/${now:%Y-%m-%d_%H-%M-%S}

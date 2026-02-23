@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from lightning import LightningModule
 from torchmetrics import MeanMetric, MinMetric
+from torchmetrics.classification import BinaryAUROC
 
 from cpgpt.loss.loss import (
     beta_loss,
@@ -25,6 +26,34 @@ from .utils import (
     patch_attention,
     safe_clone,
 )
+
+
+def _prepare_binary_auc_inputs(
+    pred_logits: torch.Tensor,
+    targets: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prepare logits/targets for robust binary AUC computation.
+
+    This helper:
+    - Converts logits to probabilities with sigmoid
+    - Flattens inputs without using `squeeze` (safe for batch_size=1)
+    - Removes non-finite rows
+    - Keeps only binary targets in {0, 1}
+    """
+    pred_probs = torch.sigmoid(pred_logits).reshape(-1)
+    targets_flat = targets.reshape(-1)
+
+    finite_mask = torch.isfinite(pred_probs) & torch.isfinite(targets_flat)
+    pred_probs = pred_probs[finite_mask]
+    targets_flat = targets_flat[finite_mask]
+
+    rounded_targets = targets_flat.round()
+    binary_mask = (rounded_targets == 0) | (rounded_targets == 1)
+
+    pred_probs = pred_probs[binary_mask]
+    clean_targets = rounded_targets[binary_mask].long()
+
+    return pred_probs, clean_targets
 
 
 class CpGPTLitModule(LightningModule):
@@ -90,6 +119,11 @@ class CpGPTLitModule(LightningModule):
 
         # for tracking best so far validation loss
         self.val_loss_best = MinMetric()
+
+        # for AUC calculation in test
+        self.test_auc = BinaryAUROC()
+        self._auc_enabled_for_run = True
+        self._auc_warning_message: str | None = None
 
         # for random number generation
         self.rng = np.random.default_rng(seed)
@@ -167,6 +201,36 @@ class CpGPTLitModule(LightningModule):
         # otherwise metric would be reset by lightning after each epoch
         self.log("val/loss_best", self.val_loss_best.compute(), sync_dist=True, prog_bar=True)
         self.val_loss.reset()  # reset val loss for next epoch
+
+    def on_test_start(self) -> None:
+        """Initialize test metrics at the start of testing."""
+        self.test_auc.reset()
+        self._auc_enabled_for_run = True
+        self._auc_warning_message = None
+
+    def _warn_auc_once(self, message: str) -> None:
+        """Log a rank-zero warning once per test run."""
+        if self._auc_warning_message is not None:
+            return
+        self._auc_warning_message = message
+        self.print(message)
+
+    def on_test_epoch_end(self) -> None:
+        """Process test results at the end of an epoch and calculate AUC."""
+        if self._auc_enabled_for_run:
+            try:
+                auc_score = self.test_auc.compute()
+            except (RuntimeError, ValueError):
+                self._warn_auc_once(
+                    "AUC skipped: no valid binary samples collected during test epoch.",
+                )
+            else:
+                if torch.isfinite(auc_score):
+                    self.log("test/auc", auc_score, sync_dist=True, prog_bar=True)
+                else:
+                    self._warn_auc_once("AUC skipped: computed value is non-finite.")
+
+        self.test_auc.reset()
 
     def on_predict_epoch_start(self) -> None:
         """Initialize embeddings at the start of prediction epoch if in reconstruct mode."""
@@ -466,7 +530,53 @@ class CpGPTLitModule(LightningModule):
             batch_idx (int): Batch index
 
         """
-        loss_dict = self._shared_val_step(batch)
+        # Get predictions for AUC calculation
+        n_splits = min(self.hparams.training.get("generative_splits", 2), 2)
+        meth, mask_na = self._get_meth_and_na_mask(batch)
+        meth_original = safe_clone(meth)
+        current_input_masks = self._initialize_input_masks(meth, mask_na, n_splits)
+        input_data = self._pad_input_data(
+            batch,
+            meth,
+            mask_na,
+            current_input_masks,
+            binarize_input=self.hparams.training.get("binarize_input", False),
+        )
+        full_sequence_embeddings = self.net.encode_sequence(batch["dna_embeddings"])
+        loss_inputs = {"meth": meth_original, "mask_na": mask_na}
+        loss_inputs = self._forward_pass(
+            batch,
+            input_data,
+            loss_inputs,
+            full_sequence_embeddings,
+            current_input_masks,
+        )
+
+        # Collect predictions and targets for AUC if condition decoder is used.
+        if self.net.use_condition_decoder and "pred_conditions" in loss_inputs and "obsm" in loss_inputs:
+            condition_loss_type = self.hparams.training.get("condition_decoder_loss")
+            if condition_loss_type != "bce":
+                self._auc_enabled_for_run = False
+                self._warn_auc_once(
+                    f"AUC disabled: condition_decoder_loss={condition_loss_type!r} is not 'bce'.",
+                )
+            else:
+                pred_conditions = loss_inputs["pred_conditions"].detach()
+                obsm = loss_inputs["obsm"].detach()
+
+                # BinaryAUROC assumes one logit per sample.
+                if pred_conditions.ndim > 1 and pred_conditions.shape[-1] != 1:
+                    self._auc_enabled_for_run = False
+                    self._warn_auc_once(
+                        "AUC disabled: pred_conditions has more than one output channel. "
+                        "Use a multiclass/multilabel AUROC metric instead.",
+                    )
+                else:
+                    pred_probs, targets = _prepare_binary_auc_inputs(pred_conditions, obsm)
+                    if pred_probs.numel() > 0:
+                        self.test_auc.update(pred_probs, targets)
+
+        loss_dict = self._calculate_losses(**loss_inputs)
         loss = loss_dict["loss"]
 
         # update and log metrics

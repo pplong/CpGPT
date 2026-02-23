@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 import hydra
+import lightning as L
 import rootutils
 from omegaconf import DictConfig
 
